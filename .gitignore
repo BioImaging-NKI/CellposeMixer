@@ -68,3 +68,7 @@ cellpose_mixer/
 # Local notes for Claude Code: never commit (contain local paths)
 CLAUDE.md
 docs/PLAN.md
+
+# Claude Code: project-local memory and personal settings (contain local paths)
+.claude/memory/
+.claude/settings.local.json
