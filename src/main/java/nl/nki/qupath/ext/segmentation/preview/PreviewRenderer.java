@@ -8,7 +8,8 @@ import org.bytedeco.opencv.opencv_core.Mat;
 import qupath.opencv.tools.OpenCVTools;
 
 /**
- * Turns the mixed 2-channel image into an RGB preview: magenta = cyto/membrane, green = nucleus.
+ * Turns the mixed 2-channel image into an RGB preview: magenta = cyto/membrane, green = nucleus,
+ * or one of the two channels in grayscale (see {@link Display}).
  * <p>
  * The display mimics the normalization Cellpose will receive:
  * <ul>
@@ -24,7 +25,21 @@ public final class PreviewRenderer {
 
     public record Result(WritableImage image, long mixMillis, long renderMillis) {}
 
+    /** Which mixed channel(s) to show. A single channel is shown in grayscale. */
+    public enum Display {
+        BOTH("Both"), NUCLEUS("Nucleus"), CYTO("Cyto/membrane");
+
+        private final String label;
+        Display(String label) { this.label = label; }
+        @Override public String toString() { return label; }
+    }
+
     public static Result render(PreviewRegion region, MixChannelsOp op, CellposeParameters params, WritableImage reuse) {
+        return render(region, op, params, Display.BOTH, reuse);
+    }
+
+    public static Result render(PreviewRegion region, MixChannelsOp op, CellposeParameters params, Display display,
+                                WritableImage reuse) {
         int w = region.getWidth(), h = region.getHeight();
 
         long t0 = System.nanoTime();
@@ -58,7 +73,11 @@ public final class PreviewRenderer {
                         int i = row + x;
                         int c = toByte(cyto[i], cr[0], cr[1]);
                         int n = toByte(nuc[i], nr[0], nr[1]);
-                        argb[i] = 0xFF000000 | (c << 16) | (n << 8) | c;
+                        argb[i] = switch (display) {
+                            case BOTH -> 0xFF000000 | (c << 16) | (n << 8) | c;
+                            case NUCLEUS -> 0xFF000000 | (n << 16) | (n << 8) | n;
+                            case CYTO -> 0xFF000000 | (c << 16) | (c << 8) | c;
+                        };
                     }
                 }
             }

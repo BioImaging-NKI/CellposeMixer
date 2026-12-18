@@ -74,7 +74,8 @@ public final class CellposeRunner {
                     .cellposeChannels(1, 2)
                     .cellprobThreshold(params.getCellprobThreshold())
                     .flowThreshold(params.getFlowThreshold())
-                    .diameter(params.diameterPixels(pixelSize));
+                    .diameter(params.diameterPixels(pixelSize))
+                    .simplify(0); // BIOP default 1.4 px simplifies outlines into coarse polygons; keep the mask contour
             if (params.getNormalization() == CellposeParameters.Normalization.PER_TILE)
                 builder.normalizePercentiles(params.getNormLowPercentile(), params.getNormHighPercentile());
             else

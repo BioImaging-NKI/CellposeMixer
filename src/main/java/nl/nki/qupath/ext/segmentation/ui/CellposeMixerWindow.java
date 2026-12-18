@@ -22,6 +22,7 @@ import javafx.scene.layout.VBox;
 import javafx.scene.paint.Color;
 import javafx.stage.FileChooser;
 import javafx.stage.Stage;
+import javafx.stage.WindowEvent;
 import nl.nki.qupath.ext.segmentation.mixer.CellposeParameters;
 import nl.nki.qupath.ext.segmentation.mixer.CombineMode;
 import nl.nki.qupath.ext.segmentation.mixer.MixerSettings;
@@ -32,6 +33,7 @@ import nl.nki.qupath.ext.segmentation.preview.IntensityScale;
 import nl.nki.qupath.ext.segmentation.scaling.AutoScaler;
 import nl.nki.qupath.ext.segmentation.cellpose.CellposeCheck;
 import nl.nki.qupath.ext.segmentation.cellpose.CellposeRunner;
+import nl.nki.qupath.ext.segmentation.CellposeMixer;
 import javafx.scene.control.TextField;
 import javafx.scene.control.ProgressBar;
 import qupath.lib.gui.tools.GuiTools;
@@ -44,6 +46,7 @@ import qupath.lib.gui.QuPathGUI;
 import qupath.lib.images.ImageData;
 import qupath.lib.objects.PathCellObject;
 import qupath.lib.objects.PathObject;
+import qupath.lib.objects.PathObjectTools;
 import qupath.lib.roi.interfaces.ROI;
 
 import java.awt.geom.PathIterator;
@@ -53,6 +56,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -83,7 +87,16 @@ public class CellposeMixerWindow {
     private final CheckBox clipCheck = new CheckBox("Clip each channel to 0–1");
     private final ComboBox<CellposeParameters.Normalization> normCombo = new ComboBox<>();
     private final ComboBox<Integer> maxSizeCombo = new ComboBox<>();
-    private final CheckBox showDetectionsCheck = new CheckBox("Show detections");
+    private final ComboBox<PreviewRenderer.Display> displayCombo = new ComboBox<>();
+    /** Outlines in the preview: {@link #OUTLINES_NONE}, {@link #OUTLINES_ALL} or a {@link CellposeRun}. */
+    private final ComboBox<Object> outlineCombo = new ComboBox<>();
+    private static final String OUTLINES_NONE = "No detections";
+    private static final String OUTLINES_ALL = "All detections in image";
+    private static final int MAX_RUNS = 10;
+    private int runCounter = 0;
+    private final Button restoreRunButton = new Button("Put back in image");
+    private final Button runSettingsButton = new Button("Load its settings");
+    private final CheckBox viewerDetectionsCheck = new CheckBox("Detections in QuPath viewer");
     private final CheckBox syncViewerCheck = new CheckBox("Show focused channel in viewer");
     private final CheckBox logAxisCheck = new CheckBox("Log intensity axis");
     private final ComboBox<Path> historyCombo = new ComboBox<>();
@@ -102,6 +115,7 @@ public class CellposeMixerWindow {
     private final TextField tileSizeField = new TextField();
     private final CheckBox measureCheck = new CheckBox("Measure intensity");
     private final Button runButton = new Button("Run Cellpose on selected annotation(s)");
+    private final Button projectScriptButton = new Button("Create project script…");
 
     private ImageData<BufferedImage> imageData;
     private MixerSettings settings = new MixerSettings();
@@ -127,7 +141,11 @@ public class CellposeMixerWindow {
 
     public CellposeMixerWindow(QuPathGUI qupath) {
         this.qupath = qupath;
-        stage.initOwner(qupath.getStage());
+        // Deliberately no initOwner(): an owned window stays above QuPath and can't be minimized on its own (Windows).
+        // As a top-level window it gets its own taskbar entry; close it together with QuPath's main window.
+        var mainStage = qupath.getStage();
+        stage.getIcons().setAll(mainStage.getIcons());
+        mainStage.addEventHandler(WindowEvent.WINDOW_HIDDEN, e -> stage.close());
         stage.setTitle("CellposeMixer");
         stage.setScene(new Scene(buildLayout(), 1350, 820));
         stage.setOnShown(e -> {
@@ -144,6 +162,7 @@ public class CellposeMixerWindow {
 
     public void show() {
         stage.show();
+        stage.setIconified(false);
         stage.toFront();
     }
 
@@ -197,8 +216,26 @@ public class CellposeMixerWindow {
                 PER_TILE: percentiles per Cellpose tile (watch for contrast jumps between tiles)
                 GLOBAL: percentiles over the whole annotation
                 NONE: mixed values as they are (preview shows 0–1)"""));
-        showDetectionsCheck.setSelected(true);
-        showDetectionsCheck.setOnAction(e -> updateOutlines());
+        outlineCombo.getItems().setAll(OUTLINES_NONE, OUTLINES_ALL);
+        outlineCombo.setValue(OUTLINES_ALL);
+        outlineCombo.setPrefWidth(420);
+        outlineCombo.setTooltip(new Tooltip("""
+                Detection outlines in the preview.
+                Each Cellpose run of this session is listed (newest first), so you can compare runs:
+                choose one to see only its detections. Runs are kept until you switch image or close QuPath."""));
+        outlineCombo.setOnAction(e -> {
+            updateRunButtons();
+            updateOutlines();
+        });
+        restoreRunButton.setTooltip(new Tooltip("Replace the detections in this run's annotation(s) with this run's "
+                + "detections (e.g. when an earlier run was better)"));
+        restoreRunButton.setOnAction(e -> restoreRun());
+        runSettingsButton.setTooltip(new Tooltip("Load the mixer and Cellpose settings used for this run"));
+        runSettingsButton.setOnAction(e -> loadRunSettings());
+        updateRunButtons();
+        viewerDetectionsCheck.setTooltip(new Tooltip("Show or hide all detections in the main QuPath viewer "
+                + "(same as View > Show detections)"));
+        viewerDetectionsCheck.selectedProperty().bindBidirectional(qupath.getOverlayOptions().showDetectionsProperty());
         syncViewerCheck.setTooltip(new Tooltip("Click a channel row: the main viewer shows only that channel, "
                 + "with its low–high range as display range. This changes the viewer's Brightness & Contrast settings."));
         syncViewerCheck.setOnAction(e -> syncViewer());
@@ -213,7 +250,16 @@ public class CellposeMixerWindow {
             MixerPrefs.LOG_INTENSITY_AXIS.set(logAxisCheck.isSelected());
             rows.forEach(r -> r.setScale(intensityScale()));
         });
-        var options2 = new FlowPane(10, 6, logAxisCheck, showDetectionsCheck, syncViewerCheck);
+        displayCombo.getItems().addAll(PreviewRenderer.Display.values());
+        displayCombo.setValue(PreviewRenderer.Display.BOTH);
+        displayCombo.setTooltip(new Tooltip("Preview: both mixed channels (magenta = cyto/membrane, green = nucleus), "
+                + "or one of them in grayscale"));
+        displayCombo.setOnAction(e -> markDirty());
+        var options2 = new FlowPane(10, 6, new Label("Show"), displayCombo, logAxisCheck, syncViewerCheck);
+        options2.setAlignment(Pos.CENTER_LEFT);
+        var options3 = new FlowPane(10, 6, new Label("Outlines"), outlineCombo, restoreRunButton, runSettingsButton,
+                viewerDetectionsCheck);
+        options3.setAlignment(Pos.CENTER_LEFT);
 
         var header = new HBox(6, fixedLabel("Channel", 110), fixedLabel("N   C", 60),
                 fixedLabel("Range (histogram of preview region)", ChannelRow.SLIDER_WIDTH),
@@ -223,7 +269,7 @@ public class CellposeMixerWindow {
 
         var channelScroll = new ScrollPane(channelBox);
         channelScroll.setFitToWidth(true);
-        var left = new VBox(6, options, options2, new Separator(), header, channelScroll, new Separator(),
+        var left = new VBox(6, options, options2, options3, new Separator(), header, channelScroll, new Separator(),
                 buildCellposePanel());
         VBox.setVgrow(channelScroll, javafx.scene.layout.Priority.ALWAYS);
         left.setPadding(new Insets(6));
@@ -232,7 +278,7 @@ public class CellposeMixerWindow {
         var split = new SplitPane(left, preview);
         split.setDividerPositions(0.45);
 
-        var legend = new Label("Preview: magenta = cyto/membrane, green = nucleus. Scroll = zoom, drag = pan, double-click = fit.");
+        var legend = new Label("Preview (Show = Both): magenta = cyto/membrane, green = nucleus. Scroll = zoom, drag = pan, double-click = fit.");
         var statusLine = new HBox(8, status, progressBar, cancelButton);
         statusLine.setAlignment(Pos.CENTER_LEFT);
         var bottom = new VBox(2, statusLine, legend);
@@ -281,9 +327,13 @@ public class CellposeMixerWindow {
         for (var f : new TextField[] {diameterField, cellprobField, flowField, tileSizeField})
             f.setPrefColumnCount(5);
 
+        projectScriptButton.setOnAction(e -> createProjectScript());
+        projectScriptButton.setTooltip(new Tooltip("Write a script to the project (Automate > Project scripts) that runs Cellpose "
+                + "with a saved settings file; use Run > Run for project in the script editor"));
+
         var title = new Label("Cellpose");
         title.setStyle("-fx-font-weight: bold;");
-        return new VBox(6, title, grid, runButton);
+        return new VBox(6, title, grid, new HBox(8, runButton, projectScriptButton));
     }
 
     /** Text field showing a number; Enter or leaving the field writes it back, invalid input is reverted. */
@@ -377,8 +427,14 @@ public class CellposeMixerWindow {
             try {
                 var result = CellposeRunner.run(imageDataNow, annotations, settingsCopy,
                         msg -> Platform.runLater(() -> setStatus(msg + " (see the QuPath log for Cellpose output)")));
+                var detections = new java.util.LinkedHashMap<PathObject, List<PathObject>>();
+                for (var a : annotations)
+                    detections.put(a, a.getChildObjects().stream().filter(PathObject::isDetection).toList());
                 Platform.runLater(() -> {
                     finishRun();
+                    if (imageData == imageDataNow)
+                        addRun(new CellposeRun(++runCounter, java.time.LocalTime.now(), MixerSettingsIO.toJson(settingsCopy),
+                                settingsCopy.getCellpose(), detections));
                     updateOutlines();
                     setStatus(String.format("Cellpose done: %d detections in %d annotation(s) in %.1f s",
                             result.nDetections(), result.nAnnotations(), result.millis() / 1000.0));
@@ -393,6 +449,67 @@ public class CellposeMixerWindow {
                 });
             }
         });
+    }
+
+    private static final String CURRENT_SETTINGS = "Current settings in this window (saved first)";
+
+    /**
+     * Write a Groovy script to the project's scripts folder that runs Cellpose with a settings file, and open it in
+     * the script editor; the user runs it with Run > Run for project.
+     */
+    private void createProjectScript() {
+        var dir = projectDir();
+        if (dir == null) {
+            Dialogs.showWarningNotification("CellposeMixer", "Open a project first.");
+            return;
+        }
+        List<Path> files;
+        try {
+            files = MixerSettingsIO.listHistory(dir);
+        } catch (IOException e) {
+            logger.warn("Could not list settings history", e);
+            files = List.of();
+        }
+        var choices = new ArrayList<String>();
+        files.forEach(f -> choices.add(f.getFileName().toString()));
+        choices.add(CURRENT_SETTINGS);
+        var selectedFile = historyCombo.getValue();
+        String defaultChoice = selectedFile != null ? selectedFile.getFileName().toString() : choices.get(0);
+
+        var params = new ParameterList()
+                .addChoiceParameter("settings", "Settings", defaultChoice, choices,
+                        "Settings file saved in this project (newest first)")
+                .addChoiceParameter("target", "Segment in each image", CellposeMixer.Target.ALL_ANNOTATIONS,
+                        List.of(CellposeMixer.Target.values()), """
+                                All annotations: every area annotation not inside another annotation
+                                Entire image: a locked full-image annotation is added (reused on a re-run)
+                                Biggest annotation: only the area annotation with the largest area""");
+        if (!GuiTools.showParameterDialog("Create project script", params))
+            return;
+        String settingsName = (String) params.getChoiceParameterValue("settings");
+        var target = (CellposeMixer.Target) params.getChoiceParameterValue("target");
+        try {
+            if (CURRENT_SETTINGS.equals(settingsName)) {
+                settingsName = MixerSettingsIO.saveToProject(settings, dir).getFileName().toString();
+                refreshHistory();
+            }
+            String baseName = settingsName.replaceFirst("\\.json$", "").replaceFirst("^cellpose_mixer_", "");
+            var script = dir.resolve("scripts").resolve(String.format("CellposeMixer_%s_%s.groovy",
+                    baseName, target.name().toLowerCase(java.util.Locale.ROOT)));
+            if (Files.exists(script) && !Dialogs.showConfirmDialog("CellposeMixer",
+                    script.getFileName() + " already exists. Overwrite it?"))
+                return;
+            Files.createDirectories(script.getParent());
+            Files.writeString(script, CellposeMixer.createScript(settingsName, target), StandardCharsets.UTF_8);
+            setStatus("Created project script " + script.getFileName()
+                    + " – in the script editor choose Run > Run for project");
+            var editor = qupath.getScriptEditor();
+            if (editor != null)
+                editor.showScript(script.toFile());
+        } catch (IOException e) {
+            logger.error("Could not create project script", e);
+            Dialogs.showErrorMessage("CellposeMixer", "Could not create the script:\n" + e.getMessage());
+        }
     }
 
     private void finishRun() {
@@ -445,6 +562,8 @@ public class CellposeMixerWindow {
     // ---------------------------------------------------------------- image & settings
 
     private void setImageData(ImageData<BufferedImage> imageData) {
+        if (imageData != this.imageData)
+            clearRuns();
         this.imageData = imageData;
         setRegion(null);
         preview.setImage(null);
@@ -748,7 +867,8 @@ public class CellposeMixerWindow {
             return;
         try {
             var op = settings.createOp(channelNames, false);
-            var result = PreviewRenderer.render(region, op, settings.getCellpose(), previewImage);
+            var result = PreviewRenderer.render(region, op, settings.getCellpose(), displayCombo.getValue(),
+                    previewImage);
             previewImage = result.image();
             preview.setImage(previewImage);
             String warning = op.getNucleus().isEmpty() ? "  —  no nucleus channel selected" : "";
@@ -772,14 +892,98 @@ public class CellposeMixerWindow {
         }
         var outlines = new ArrayList<PreviewPane.Outline>();
         addOutline(outlines, region.getRoi(), ANNOTATION_COLOR);
-        if (showDetectionsCheck.isSelected()) {
-            for (var detection : imageData.getHierarchy().getAllDetectionsForROI(region.getRoi())) {
-                addOutline(outlines, detection.getROI(), DETECTION_COLOR);
-                if (detection instanceof PathCellObject cell && cell.getNucleusROI() != null)
-                    addOutline(outlines, cell.getNucleusROI(), NUCLEUS_COLOR);
-            }
+        Collection<PathObject> detections;
+        if (outlineCombo.getValue() instanceof CellposeRun run) {
+            var r = region.getRoi();
+            detections = run.detectionsByParent().values().stream().flatMap(List::stream)
+                    .filter(d -> d.getROI() != null && intersectsBounds(d.getROI(), r))
+                    .toList();
+        } else if (OUTLINES_ALL.equals(outlineCombo.getValue())) {
+            detections = imageData.getHierarchy().getAllDetectionsForROI(region.getRoi());
+        } else {
+            detections = List.of();
+        }
+        for (var detection : detections) {
+            addOutline(outlines, detection.getROI(), DETECTION_COLOR);
+            if (detection instanceof PathCellObject cell && cell.getNucleusROI() != null)
+                addOutline(outlines, cell.getNucleusROI(), NUCLEUS_COLOR);
         }
         preview.setOutlines(outlines);
+    }
+
+    private static boolean intersectsBounds(ROI a, ROI b) {
+        return a.getBoundsX() < b.getBoundsX() + b.getBoundsWidth() && b.getBoundsX() < a.getBoundsX() + a.getBoundsWidth()
+                && a.getBoundsY() < b.getBoundsY() + b.getBoundsHeight() && b.getBoundsY() < a.getBoundsY() + a.getBoundsHeight();
+    }
+
+    // ---------------------------------------------------------------- comparing runs
+
+    /** Add a finished run at the top of the outline list and show it. */
+    private void addRun(CellposeRun run) {
+        var items = outlineCombo.getItems();
+        items.add(2, run);
+        var runs = items.stream().filter(CellposeRun.class::isInstance).toList();
+        if (runs.size() > MAX_RUNS)
+            items.removeAll(runs.subList(MAX_RUNS, runs.size()));
+        outlineCombo.setValue(run);
+    }
+
+    /** Forget the runs (another image was opened). */
+    private void clearRuns() {
+        outlineCombo.getItems().removeIf(CellposeRun.class::isInstance);
+        if (outlineCombo.getValue() == null || outlineCombo.getValue() instanceof CellposeRun)
+            outlineCombo.setValue(OUTLINES_ALL);
+    }
+
+    private void updateRunButtons() {
+        boolean isRun = outlineCombo.getValue() instanceof CellposeRun;
+        restoreRunButton.setDisable(!isRun);
+        runSettingsButton.setDisable(!isRun);
+    }
+
+    private void loadRunSettings() {
+        if (!(outlineCombo.getValue() instanceof CellposeRun run))
+            return;
+        settings = MixerSettingsIO.fromJson(run.settingsJson());
+        rebuildRows();
+        setStatus("Loaded the settings of run " + run.number());
+    }
+
+    /** Replace the current detections in the run's annotations with the run's detections. */
+    private void restoreRun() {
+        if (!(outlineCombo.getValue() instanceof CellposeRun run) || imageData == null)
+            return;
+        var hierarchy = imageData.getHierarchy();
+        // Detections that would be lost for good: not part of any run kept in this session
+        var kept = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<PathObject, Boolean>());
+        outlineCombo.getItems().stream().filter(CellposeRun.class::isInstance)
+                .forEach(o -> ((CellposeRun) o).detectionsByParent().values().forEach(kept::addAll));
+        long lost = run.detectionsByParent().keySet().stream()
+                .filter(p -> PathObjectTools.hierarchyContainsObject(hierarchy, p))
+                .flatMap(p -> p.getChildObjects().stream())
+                .filter(d -> d.isDetection() && !kept.contains(d))
+                .count();
+        if (lost > 0 && !Dialogs.showConfirmDialog("CellposeMixer", String.format(
+                "%d detection(s) in the annotation(s) of run %d are not from a run of this session "
+                        + "and will be removed.%n%nContinue?", lost, run.number())))
+            return;
+
+        int nRestored = 0, nMissing = 0;
+        for (var entry : run.detectionsByParent().entrySet()) {
+            var parent = entry.getKey();
+            if (!PathObjectTools.hierarchyContainsObject(hierarchy, parent)) {
+                nMissing++;
+                continue;
+            }
+            var current = parent.getChildObjects().stream().filter(PathObject::isDetection).toList();
+            hierarchy.removeObjects(current, true);
+            parent.addChildObjects(entry.getValue());
+            nRestored += entry.getValue().size();
+        }
+        hierarchy.fireHierarchyChangedEvent(this);
+        updateOutlines();
+        setStatus(String.format("Run %d put back: %d detections%s", run.number(), nRestored,
+                nMissing > 0 ? "; " + nMissing + " annotation(s) no longer exist" : ""));
     }
 
     private void addOutline(List<PreviewPane.Outline> outlines, ROI roi, Color color) {

@@ -68,6 +68,15 @@ public class SegmentationExtension implements QuPathExtension {
 
     /** Version + build timestamp, stamped by Gradle (see build.gradle.kts). */
     static String buildInfo() {
+        var props = buildProperties();
+        return "Version " + props.getProperty("version", "?") + ", built " + props.getProperty("buildTime", "?");
+    }
+
+    static String version() {
+        return buildProperties().getProperty("version", "?");
+    }
+
+    private static Properties buildProperties() {
         var props = new Properties();
         try (InputStream in = SegmentationExtension.class.getResourceAsStream("build-info.properties")) {
             if (in != null)
@@ -75,7 +84,7 @@ public class SegmentationExtension implements QuPathExtension {
         } catch (IOException e) {
             logger.warn("Could not read build-info.properties", e);
         }
-        return "Version " + props.getProperty("version", "?") + ", built " + props.getProperty("buildTime", "?");
+        return props;
     }
 
     @Override
