@@ -23,9 +23,28 @@ $ErrorActionPreference = 'Stop'
 
 # ---- Configuration -----------------------------------------------------------
 $ProjectDir    = Split-Path -Parent $PSScriptRoot
-$QuPathDir     = 'D:\Software\Qupath\QuPath-0.7.0'
-$ExtensionsDir = 'D:\Software\Qupath\Extensions_v07\extensions'
-$Jdk25         = 'C:\Program Files\Eclipse Adoptium\jdk-25.0.2.10-hotspot'
+
+# Machine-specific paths ($QuPathParent, $ExtensionsDir, $Jdk25) live in the gitignored dev.local.ps1
+$LocalConfig   = Join-Path $PSScriptRoot 'dev.local.ps1'
+if (Test-Path $LocalConfig) {
+    . $LocalConfig
+} elseif ($Command -ne 'build') {
+    throw "Missing $LocalConfig - copy dev.local.example.ps1 to dev.local.ps1 and fill in the paths."
+}
+# Newest installed QuPath 0.7.x (survives QuPath updates such as 0.7.0 -> 0.7.1)
+$QuPathDir = $null
+$QuPathName = $null
+if ($QuPathParent) {
+    $found = Get-ChildItem $QuPathParent -Directory -Filter 'QuPath-0.7.*' -ErrorAction SilentlyContinue |
+             Sort-Object { [version]($_.Name -replace '^QuPath-', '' -replace '[^0-9.].*$', '') } |
+             Select-Object -Last 1
+    if ($found) {
+        $QuPathDir  = $found.FullName
+        $QuPathName = $found.Name   # exe/cfg are named after the folder, e.g. 'QuPath-0.7.1 (console).exe'
+    } elseif ($Command -in 'run', 'debug') {
+        throw "No QuPath-0.7.* folder found in $QuPathParent (set `$QuPathParent in dev.local.ps1)."
+    }
+}
 $JarPattern    = 'CellposeMixer-*-all.jar'
 $DeployedName  = 'CellposeMixer.jar'   # fixed name -> never two versions side by side
 # Keep Gradle caches inside the project (not in C:\Users\...\.gradle)
@@ -79,14 +98,14 @@ function Invoke-Deploy {
 
 function Start-QuPathNormal {
     Write-Host "== Starting QuPath (console)" -ForegroundColor Cyan
-    Start-Process -FilePath (Join-Path $QuPathDir 'QuPath-0.7.0 (console).exe') -WorkingDirectory $QuPathDir
+    Start-Process -FilePath (Join-Path $QuPathDir "$QuPathName (console).exe") -WorkingDirectory $QuPathDir
 }
 
 function Start-QuPathDebug {
     # The bundled runtime has no JDWP agent, so launch QuPath's own jars with a full JDK 25.
     # Classpath + JVM options are taken from the installer's .cfg so it matches the real app.
     $appDir = Join-Path $QuPathDir 'app'
-    $cfg    = Get-Content (Join-Path $appDir 'QuPath-0.7.0 (console).cfg')
+    $cfg    = Get-Content (Join-Path $appDir "$QuPathName (console).cfg")
     $cp     = $cfg | Where-Object { $_ -like 'app.classpath=*' } |
               ForEach-Object { $_.Substring('app.classpath='.Length).Replace('$APPDIR', $appDir) }
     $mainClass = ($cfg | Where-Object { $_ -like 'app.mainclass=*' }).Substring('app.mainclass='.Length)
